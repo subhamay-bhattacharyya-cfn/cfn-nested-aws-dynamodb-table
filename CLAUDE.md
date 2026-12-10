@@ -4,65 +4,50 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Overview
 
-This is a **CloudFormation template repository** that provides reusable nested stack templates for deploying S3 buckets with security best practices. Templates follow the nested stack pattern and are designed to be referenced by parent CloudFormation stacks.
+This is a **CloudFormation template repository** that provides a reusable nested stack template for deploying a DynamoDB table with configurable streams, indexes, encryption, and capacity mode. The template is designed to be referenced by parent CloudFormation stacks.
 
 **Key characteristics:**
 
-- Nested CloudFormation templates (referenced via `TemplateURL`)
-- Parameterized bucket naming with account ID, environment, and region
-- S3 security defaults: versioning enabled, public access blocked
-- Optional S3 bucket policy enforcement (encryption, secure transport)
-- Automated semantic versioning and releases
-- AWS OIDC authentication for CI/CD deployments
+- Nested CloudFormation template (referenced via `TemplateURL`)
+- Parameterized table naming with account ID, environment, and region
+- Optional DynamoDB Streams, TTL, point-in-time recovery, one LSI, and one GSI
+- KMS encryption at rest by default (AWS-managed key `alias/aws/dynamodb` unless a KMS key is supplied)
+- CI build and deployment via a reusable workflow
+- Changelog and release generation from conventional commits (git-cliff)
 
 ## Project Structure
 
 ```text
-templates/
-├── s3-bucket.yaml                # Nested template: S3 bucket creation
-└── s3-bucket-policy.yaml         # Nested template: S3 bucket policy
+cloudformation/
+├── template.yaml                 # Nested template: DynamoDB table
+├── parameters.json               # Parameter overrides used by CI for the stack
+└── stack-config.json             # Stack name, template file, and parameter file used by CI
 
 parameters/
-├── dev.json                       # Parameters for development environment
-├── staging.json                   # Parameters for staging environment
-├── prod.json                      # Parameters for production environment
-├── policy-dev.json                # Bucket policy parameters (development)
-├── policy-staging.json            # Bucket policy parameters (staging)
-└── policy-prod.json               # Bucket policy parameters (production)
+├── parameters.json               # Annotated reference of all template parameters
+├── dynamodb-dev.json             # Example parameters: development (devl)
+├── dynamodb-staging.json         # Example parameters: staging
+└── dynamodb-prod.json            # Example parameters: production
 
 .github/workflows/
-├── ci.yaml                        # Validates, deploys, and cleans up templates
-├── release.yaml                   # Semantic release on push to main
-└── create-branch.yaml             # Auto-create feature branches from issues
+├── ci.yaml                       # Loads stack config, calls reusable CI build, changelog, release
+├── create-branch.yaml            # Auto-create feature branches from issues
+├── claude.yaml                   # Claude Code GitHub workflow
+├── claude-code-review.yaml       # Claude Code review workflow
+├── notify.yaml                   # Notification workflow
+└── setup-environments.yaml       # GitHub environment setup
 
-scripts/plugins/
-├── release.config.js              # Semantic-release configuration
-└── (other release plugins)        # Custom commit analysis, notes generation
+.env/
+└── environments.yaml             # Environment-to-GitHub-environment mapping and regions
 
-.claude/
-├── settings.json                  # Claude Code workspace settings
-└── settings.local.json            # Local overrides
-
-.devcontainer/
-└── devcontainer.json              # Dev container setup (Node.js 20)
-
-package.json                       # Dependencies: semantic-release, commitizen
-README.md                          # Template documentation and usage examples
+.claude/.skills/                  # Project skills and index
+.devcontainer/devcontainer.json   # Dev container setup
+.gitattributes                    # Line ending normalization
+CHANGELOG.md                      # Generated changelog
+README.md                         # Template documentation and usage examples
 ```
 
 ## Development Commands
-
-### Install dependencies
-
-```bash
-npm ci
-```
-
-### Trigger semantic release (usually automatic on main)
-
-```bash
-npm run release
-```
 
 ### Commit with conventional commit format
 
@@ -70,27 +55,31 @@ npm run release
 npx cz commit
 ```
 
-Select `feat`, `fix`, or `chore` type. Only `feat` and `fix` trigger releases.
+Use the `feat`, `fix`, or `chore` types. Only `feat` and `fix` commits affect the version.
 
 ## Key Architecture Concepts
 
 ### Nested Stack Pattern
 
-This repo provides **nested stack templates** — templates that are referenced from parent/root CloudFormation stacks via `TemplateURL`. The templates are self-contained and export outputs for cross-stack references.
+This repo provides a **nested stack template**, referenced from parent/root CloudFormation stacks via `TemplateURL`. The template is self-contained and exports outputs for cross-stack references.
 
 - **Parent stack** calls: `AWS::CloudFormation::Stack` with `TemplateURL` pointing to S3
-- **Nested templates** output values via `Outputs` section with `Export`
+- **Nested template** exposes values via the `Outputs` section, each with an `Export`
 - Parent retrieves outputs via `!GetAtt NestedStack.Outputs.OutputKey`
 
-### Bucket Naming Convention
+Export names are scoped to the stack: `${AWS::StackName}-TableName`, `${AWS::StackName}-TableArn`, `${AWS::StackName}-StreamArn`.
 
-Bucket names follow a deterministic pattern driven by parameters:
+### Table Naming Convention
+
+Table names follow a deterministic pattern driven by parameters:
 
 ```bash
-{ProjectName}-{BucketBaseName}-{AccountId}-{Environment}-{Region}[-{CiSuffix}]
+{ProjectName}-{TableBaseName}-{AccountId}-{Environment}-{Region}[-{CiSuffix}]
 ```
 
-Example: `myproject-cfn-bucket-123456789012-devl-us-east-1`
+Example: `cfn-nested-dynamodb-table-123456789012-devl-us-east-1`
+
+Index names reuse the same prefix with `-LSI1` or `-GSI1` appended.
 
 This ensures:
 
@@ -100,167 +89,133 @@ This ensures:
 
 ### Parameter-Driven Configuration
 
-Both templates accept parameters to support:
+The template is configured entirely through parameters. Conditions gate optional features:
 
-- **Standalone mode**: Direct bucket name provided
-- **Integrated mode**: Bucket name constructed from project/environment parameters
+- `HasCiSuffix`: appends `CiSuffix` to the table name when non-empty
+- `HasSortKey`: adds a sort key only when `SortKeyName` is non-empty
+- `IsProvisioned`: sets `ProvisionedThroughput` only when `BillingMode` is `PROVISIONED`
+- `EnableStreamConfig`, `EnableTTLConfig`, `EnablePITRConfig`: toggle streams, TTL, and PITR
+- `EnableLSI1` (requires a sort key), `EnableGSI1` (with optional GSI sort key): toggle indexes
+- `HasCustomKmsKey`, `IsKmsKeyArn`, `IsKmsKeyAlias`: resolve the `KmsKey` value to an ARN, alias, or the default AWS-managed key
 
-The `s3-bucket-policy.yaml` template checks if `BucketName` is provided; if not, it constructs the name using the same parameters as the bucket template.
+Boolean-style parameters are strings `'true'` / `'false'`, not CloudFormation `Boolean` types.
 
 ## Key Files to Understand
 
-### `templates/s3-bucket.yaml`
+### `cloudformation/template.yaml`
 
-**Purpose:** Creates an S3 bucket with security defaults
+**Purpose:** Creates a DynamoDB table with optional streams, indexes, TTL, PITR, and KMS encryption.
 
 **Key inputs:**
 
-- `ProjectName` (required): Project prefix
-- `BucketBaseName` (default: `cfn-bucket`): Base name component
-- `environment`: Environment label (devl, stag, prod)
-- `CiSuffix`: Optional suffix for CI/CD unique deployments
+- `ProjectName` (default: `cfn-nested`): table name prefix
+- `TableBaseName` (default: `dynamodb-table`): base name component
+- `Environment` (default: `devl`, allowed: `devl`, `test`, `prod`): environment label
+- `CiSuffix` (default: empty): optional suffix for CI/CD unique deployments
+- `KmsKey` (default: `SB-KMS`): key name, alias, or ARN; empty value is accepted by the pattern
+- `BillingMode` (`PAY_PER_REQUEST` or `PROVISIONED`) with read/write capacity parameters
+- `PartitionKeyName` / `PartitionKeyType`, optional `SortKeyName` / `SortKeyType`
+- `EnableStreams` / `StreamViewType`, `EnablePointInTimeRecovery`, `EnableTTL` / `TTLAttributeName`
+- `LSI1*` and `GSI1*` parameters for one local and one global secondary index
 
 **Key outputs:**
 
-- `S3BucketName`: Bucket name (exported for parent stack)
-- `S3BucketArn`: Bucket ARN
+- `TableName`: table name (exported as `${AWS::StackName}-TableName`)
+- `TableArn`: table ARN (exported as `${AWS::StackName}-TableArn`)
+- `StreamArn`: stream ARN, only when streams are enabled (exported as `${AWS::StackName}-StreamArn`)
 
 **Features:**
 
-- Versioning enabled by default
-- Public access blocking enabled (all 4 options)
-- Conditional naming: different bucket name with/without CI suffix
+- `DeletionPolicy` and `UpdateReplacePolicy` are both `Delete`: the table is removed on stack delete or replacement, so take care with production data
+- Server-side encryption is always enabled (KMS)
+- Tags: `Environment` and `ManagedBy=CloudFormation`
 
-### `templates/s3-bucket-policy.yaml`
+### `cloudformation/stack-config.json`
 
-**Purpose:** Applies an optional S3 bucket policy for encryption and transport security
+Tells CI which stack name, template, and parameter file to use:
 
-**Key inputs:** Same as bucket template, plus `BucketName` (standalone mode)
+- `stackName`: `dynamodb-table-nested-stack-template`
+- `templateFile`: `cloudformation/template.yaml`
+- `parameterFile`: `cloudformation/parameters.json`
 
-**Behavior:**
+### `parameters/`
 
-- If `BucketName` provided (non-empty), use it directly
-- Otherwise, construct name from ProjectName/BucketBaseName/environment/CiSuffix
-- Enforces S3 encryption on PutObject
-- Enforces HTTPS-only transport
+- `parameters.json` documents every parameter with a `Description`. Keep it in sync when the template adds or changes a parameter.
+- `dynamodb-{dev,staging,prod}.json` are environment examples in the `ParameterKey` / `ParameterValue` format used by `aws cloudformation deploy --parameter-overrides`.
+
+**Known inconsistency:** the template allows `devl`, `test`, `prod` for `Environment`, but `parameters/parameters.json` describes `devl, stag, prod`. Reconcile these before adding new environment values.
 
 ### `.github/workflows/ci.yaml`
 
 **Triggered on:**
 
-- Manual workflow_dispatch (anytime)
-- Pull requests (any branch)
-- Pushes to `feature/**` and `bug/**` branches
+- Manual `workflow_dispatch`
+- Pushes to `main`, `feature/**`, and `bug/**` that touch `cloudformation/**` or `ci.yaml`
+- Pull requests to `main` that touch `cloudformation/**`
 
-**Path filter:** Only runs if changes to `templates/`, `parameters/`, or `.github/workflows/ci.yaml`
+**Jobs:**
 
-**Phases:**
+1. **load-config:** reads `cloudformation/stack-config.json` and writes a step summary
+2. **ci-build:** calls the reusable workflow `subhamay-bhattacharyya-gha/cfn-ci-build-reusable-wf` (`ci.yaml@main`) with environment `ci`
+3. **generate-changelog:** on `main` only, runs git-cliff, commits `CHANGELOG.md` with `[skip ci]`
+4. **create-release:** on `main` only, runs `subhamay-bhattacharyya-gha/create-release-action`
 
-1. **Validation:** `aws cloudformation validate-template` on both templates
-2. **Deployment:** Creates CloudFormation stacks in CI environment
-3. **Cleanup:** Destroys stacks (policy stack first, then bucket) for ephemeral testing
-
-**Environment setup:**
-
-- Reads config from GitHub environment variables: `AWS_REGION`, `AWS_ACCOUNT_ID`, `OIDC_ROLE_NAME`, `CFN_TEMPLATES_S3_BUCKET`
-- Uses AWS OIDC for keyless authentication via `aws-actions/configure-aws-credentials`
-- Requires GitHub environment `ci` with OIDC trust configured
-
-### `.github/workflows/release.yaml`
-
-**Triggered:** On push to main
-
-**Process:**
-
-1. Analyze commits (conventional format: `feat:`, `fix:`, `BREAKING CHANGE:`)
-2. Generate release notes
-3. Update CHANGELOG.md
-4. Create GitHub release and tag
-5. Commit version bump
-
-**Release rules:**
-
-- `feat:` → MINOR bump (0.1.0 → 0.2.0)
-- `fix:` → PATCH bump (0.1.0 → 0.1.1)
-- `BREAKING CHANGE:` → MAJOR bump (0.1.0 → 1.0.0)
-- Other commits → no release
+Environment variables and OIDC credentials are supplied through the reusable workflow and the GitHub `ci` environment.
 
 ## Testing & Validation
 
 **Manual template validation:**
 
 ```bash
-aws cloudformation validate-template --template-body file://templates/s3-bucket.yaml
-aws cloudformation validate-template --template-body file://templates/s3-bucket-policy.yaml
+aws cloudformation validate-template --template-body file://cloudformation/template.yaml
 ```
 
 **Manual stack deployment:**
 
 ```bash
-# Deploy bucket to dev environment
 aws cloudformation deploy \
-  --template-file templates/s3-bucket.yaml \
-  --stack-name my-stack-dev \
-  --parameter-overrides file://parameters/dev.json \
-  --region us-east-1
-
-# Deploy policy after bucket is created
-aws cloudformation deploy \
-  --template-file templates/s3-bucket-policy.yaml \
-  --stack-name my-policy-dev \
-  --parameter-overrides file://parameters/policy-dev.json \
+  --template-file cloudformation/template.yaml \
+  --stack-name dynamodb-table-nested-stack-template \
+  --parameter-overrides ProjectName=cfn-nested Environment=devl TableBaseName=dynamodb-table \
   --region us-east-1
 ```
 
-The CI workflow (ci.yaml) runs this full cycle automatically on PR, then cleans up.
+`--parameter-overrides` takes `KEY=VALUE` pairs. The JSON files in `parameters/` use the `ParameterKey` / `ParameterValue` array format used by `aws cloudformation create-stack --parameters file://...`, so they are not passed to `deploy`. The CI workflow runs the full build for pushes and PRs that change `cloudformation/**`.
 
 ## AWS Credentials & Environment Variables
 
-**GitHub environment variables required in `ci` environment:**
+**Environment mapping (`.env/environments.yaml`):**
 
-- `AWS_REGION`: CloudFormation deployment region
-- `AWS_ACCOUNT_ID`: AWS account to deploy into
-- `OIDC_ROLE_NAME`: IAM role name for OIDC trust (uses `arn:aws:iam::{ACCOUNT_ID}:role/{ROLE_NAME}`)
-- `CFN_TEMPLATES_S3_BUCKET`: S3 bucket where templates are stored
+- `ci` and `devl` map to the GitHub environment `AWS-CFN-TEMPLATES`
+- Region: `us-east-1`
 
-**OIDC setup:** The CI workflow uses AWS OIDC for keyless auth. The GitHub OIDC provider must trust the specified role.
+**OIDC setup:** CI uses AWS OIDC for keyless auth. The GitHub OIDC provider must trust the role configured for the environment.
 
 ## Conventional Commits & Release Flow
 
-This repo enforces conventional commits to drive semantic versioning:
+This repo uses conventional commits. Commit types:
 
-```bash
-npx cz commit
-```
+- `feat: add support for X`: MINOR release
+- `fix: correct behavior of Y`: PATCH release
+- `BREAKING CHANGE:` footer: MAJOR release
+- `chore: update deps`, `docs: clarify README`: no release
 
-Commit types:
+Changelog and release creation run only on pushes to `main`, after `ci-build` succeeds. Feature branches use the same commit format; releases happen on merge to main.
 
-- `feat: add support for X` → triggers MINOR release
-- `fix: correct behavior of Y` → triggers PATCH release
-- `chore: update deps` → no release
-- `docs: clarify README` → no release
+## When Modifying the Template
 
-Only commits to `main` trigger releases. Feature branches use this format but releases happen on merge to main.
-
-## When Modifying Templates
-
-1. **Edit the template YAML** in `templates/`
-2. **Update parameter files** in `parameters/` if new parameters added
-3. **Test locally** with `aws cloudformation validate-template`
-4. **Create a PR** with conventional commit message (e.g., `feat: add encryption key parameter`)
-5. **CI validates and deploys** to dev environment automatically
-6. **Merge to main** → release workflow creates version tag and GitHub release
+1. **Edit `cloudformation/template.yaml`**
+2. **Update `parameters/parameters.json`** and any `parameters/dynamodb-*.json` files when parameters are added or renamed
+3. **Update `cloudformation/parameters.json`** if the default CI parameters need to change
+4. **Validate locally** with `aws cloudformation validate-template`
+5. **Create a PR** with a conventional commit message (e.g., `feat: add encryption key parameter`)
+6. **CI validates and deploys** via the reusable workflow
+7. **Merge to main** → changelog and release are generated
 
 ## Dev Container
 
-Pre-configured with:
-
-- Node.js 20
-- GitHub Copilot extension
-
-Use via VS Code: `code --remote-container-url <repo-url>`
+Defined in `.devcontainer/devcontainer.json`. Use via VS Code: `code --remote-container-url <repo-url>`
 
 ## Current Branch
 
 Main branch is the release branch. Feature work branches from here and merges back via PR. Branch naming follows: `{type}/CFN-{issue-number}-{slug}` (e.g., `feature/CFN-42-add-encryption`).
-

@@ -1,6 +1,0 @@
-{
-  "ProjectName": "subhamay",
-  "DynamoDBTableBaseName": "cfn-bucket-test",
-  "Environment": "devl",
-  "CiSuffix": ""
-}
